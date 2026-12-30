@@ -159,44 +159,29 @@ def _sign_in(page, *, headed: bool) -> None:
         if not _host_is(page.url, IDP_HOST):
             raise RuntimeError("登录页来源发生变化，已停止提交凭据。")
         print("[UIS] 账号登录表单已就绪。", flush=True)
-        policy = {}
-        try:
-            with page.expect_response(
-                lambda reply: _host_is(reply.url, IDP_HOST)
-                and urlsplit(reply.url).path.endswith("/authn/verifyCodeIsNeed"),
-                timeout=3_000,
-            ) as verification_check:
-                username.fill(config.STUDENT_ID)
-                password.focus()
-            reply = verification_check.value
-            if not reply.ok:
-                raise RuntimeError(f"UIS 账号校验请求返回 HTTP {reply.status}。")
-            data = reply.json()
-            if isinstance(data, dict):
-                policy = data.get("data") if isinstance(data.get("data"), dict) else data
-        except BrowserTimeout:
-            # Some UIS account forms only request this status when challenge
-            # checking is enabled. Check the rendered prompt either way.
-            pass
-        except ValueError:
-            if not headed:
-                raise RuntimeError("UIS 的账号校验结果暂时不可读，登录表单尚未提交。") from None
+        username.fill(config.STUDENT_ID)
         password.fill(config.PASSWORD)
         verification = page.get_by_placeholder(re.compile(r"验证码|CAPTCHA|Verification Code", re.I)).filter(visible=True)
-        requires_verification = str(policy.get("result", "")).strip().lower() == "true"
-        if requires_verification or verification.count():
+        slider = page.get_by_text(re.compile(r"滑动图形验证码|请选择以下认证")).filter(visible=True)
+        if verification.count() or slider.count():
             if not headed:
                 raise RuntimeError("UIS 要求交互验证。请在本机用 --headed 完成登录后检查。")
         else:
             login = page.get_by_role("button", name=LOGIN_BUTTON).first
-            if login.is_visible():
-                login.click()
-            else:
-                login_label = page.get_by_text(LOGIN_BUTTON).filter(visible=True).first
-                if login_label.is_visible():
-                    login_label.click()
+            try:
+                if login.is_visible():
+                    login.click(timeout=10_000)
                 else:
-                    password.press("Enter")
+                    login_label = page.get_by_text(LOGIN_BUTTON).filter(visible=True).first
+                    if login_label.is_visible():
+                        login_label.click(timeout=10_000)
+                    else:
+                        password.press("Enter", timeout=10_000)
+            except BrowserTimeout:
+                if not headed:
+                    if verification.count() or slider.count():
+                        raise RuntimeError("UIS 要求交互验证。请在本机用 --headed 完成登录后检查。") from None
+                    raise RuntimeError("UIS 登录表单已填写，页面未允许提交登录。") from None
             print("[UIS] 已操作登录表单，等待成绩页。", flush=True)
 
     if headed:
