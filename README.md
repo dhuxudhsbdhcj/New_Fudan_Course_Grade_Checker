@@ -1,5 +1,25 @@
 # 复旦大学成绩自动监控与推送 (Fudan Grades Monitor)
 
+## 研究生版
+
+本分支的 **Fudan Graduate Grades Monitor** 工作流每小时打开复旦「我的成绩应用」，通过 UIS 登录，读取「成绩信息」和「所有有效课程平均绩点」。首次成功运行会发送初始化邮件，有新出分、成绩或总绩点变化时会发送更新邮件。
+
+GitHub Actions 使用现有的 `STUDENT_ID`、`UIS_PASSWORD`、`QQ_EMAIL_SENDER` 和 `QQ_SMTP_AUTH_CODE`。提交文件以后，在 **Actions → Fudan Graduate Grades Monitor → Run workflow** 从默认分支启动一次。工作流需要仓库的写入权限来保存 `graduate_grades_encrypted.json`。
+
+如需在本机先验证，安装依赖并打开浏览器，按学校页面提示完成登录。
+
+```powershell
+python -m pip install playwright cryptography
+python -m playwright install chromium
+python crawl_graduate_grades.py --headed --check
+```
+
+`--check` 只验证页面读取。若 UIS 对 GitHub 托管运行器要求额外验证，运行日志会提示登录未完成。可在已接入复旦网络、能正常使用 UIS 的本机上验证。
+
+以下是原项目的本科版文档和本地脚本说明。
+
+## 本科版说明
+
 这是一个基于 Python 和 GitHub Actions 的自动化工具，用于定时抓取复旦大学（fdjwgl.fudan.edu.cn）的个人成绩，并在出分或绩点变化时自动发送邮件通知。
 
 > 如果有用，欢迎点一下star⭐
