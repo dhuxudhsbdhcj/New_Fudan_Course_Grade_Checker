@@ -16,6 +16,10 @@ IDP_HOST = "id.fudan.edu.cn"
 LOGIN_BUTTON = re.compile(r"^(立即登录|登\s*录|Sign in|Log in|Login)$", re.I)
 GRADE_HEADERS = ("课程代码", "课程名称", "绩点", "成绩", "学分", "学习起止时间", "考试性质")
 
+
+class UISSessionError(RuntimeError):
+    """The identity provider rejected the current login session."""
+
 # Read rendered results after the app finishes loading. The portal itself
 # handles session state and sends the grade request using its normal client.
 READ_TRANSCRIPT = """(headers) => {
@@ -68,15 +72,18 @@ def _is_grade_app(url: str) -> bool:
     return _host_is(url, HOST) and urlsplit(url).path.startswith(APP_PATH)
 
 
-def _describe_login_failure(page, auth_status: dict[str, int], auth_response=None) -> str:
-    auth_result = {}
-    if auth_response is not None:
-        try:
-            body = auth_response.json()
-        except (ValueError, BrowserError):
-            body = None
-        if isinstance(body, dict):
-            auth_result = body
+def _read_auth_result(auth_response) -> dict:
+    if auth_response is None:
+        return {}
+    try:
+        body = auth_response.json()
+    except (ValueError, BrowserError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _describe_login_failure(page, auth_status: dict[str, int], auth_result: dict | None = None) -> str:
+    auth_result = auth_result or {}
     if auth_result.get("second"):
         return "UIS 返回了第二步认证要求。请在学校登录页完成这一认证步骤。"
 
@@ -157,7 +164,7 @@ def _sign_in(page, *, headed: bool) -> None:
             with page.expect_response(
                 lambda reply: _host_is(reply.url, IDP_HOST)
                 and urlsplit(reply.url).path.endswith("/authn/verifyCodeIsNeed"),
-                timeout=15_000,
+                timeout=3_000,
             ) as verification_check:
                 username.fill(config.STUDENT_ID)
                 password.focus()
@@ -168,8 +175,9 @@ def _sign_in(page, *, headed: bool) -> None:
             if isinstance(data, dict):
                 policy = data.get("data") if isinstance(data.get("data"), dict) else data
         except BrowserTimeout:
-            if not headed:
-                raise RuntimeError("UIS 未返回账号校验结果，登录表单尚未提交。") from None
+            # Some UIS account forms only request this status when challenge
+            # checking is enabled. Check the rendered prompt either way.
+            pass
         except ValueError:
             if not headed:
                 raise RuntimeError("UIS 的账号校验结果暂时不可读，登录表单尚未提交。") from None
@@ -196,7 +204,13 @@ def _sign_in(page, *, headed: bool) -> None:
     try:
         page.wait_for_url(_is_grade_app, wait_until="domcontentloaded", timeout=180_000 if headed else 45_000)
     except BrowserTimeout:
-        raise RuntimeError(_describe_login_failure(page, auth_status, auth_response)) from None
+        auth_result = _read_auth_result(auth_response)
+        message = _describe_login_failure(page, auth_status, auth_result)
+        server_message = auth_result.get("message")
+        if str(auth_result.get("code")) == "4005" and not auth_result.get("second") and isinstance(server_message, str):
+            if re.search(r"会话|\bsession\b", server_message, re.I):
+                raise UISSessionError(message) from None
+        raise RuntimeError(message) from None
     finally:
         page.remove_listener("response", record_auth_response)
     print("[UIS] 已进入研究生成绩应用。", flush=True)
@@ -206,8 +220,16 @@ def fetch_transcript(*, headed: bool = False) -> dict:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=not headed)
         try:
-            page = browser.new_page(locale="zh-CN", viewport={"width": 1440, "height": 1050})
-            _sign_in(page, headed=headed)
+            for attempt in range(2):
+                page = browser.new_page(locale="zh-CN", viewport={"width": 1440, "height": 1050})
+                try:
+                    _sign_in(page, headed=headed)
+                    break
+                except UISSessionError:
+                    if headed or attempt:
+                        raise
+                    page.close()
+                    print("[UIS] 当前登录会话失效，重新建立一次会话。", flush=True)
             if urlsplit(page.url).fragment != ROUTE[1:]:
                 page.evaluate("route => { location.hash = route; }", ROUTE)
             try:
