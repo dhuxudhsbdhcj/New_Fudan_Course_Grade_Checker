@@ -1,7 +1,9 @@
 """Read the authenticated graduate transcript through Fudan's browser UI."""
 
-from urllib.parse import urlsplit
+from dataclasses import dataclass
+import os
 import re
+from urllib.parse import urlsplit
 
 from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 
@@ -13,12 +15,28 @@ APP_PATH = "/gsapp/sys/wdcjapp/"
 ENTRY = f"https://{HOST}{APP_PATH}*default/index.do"
 ROUTE = "#/xscjcx"
 IDP_HOST = "id.fudan.edu.cn"
+VPN_HOST = "webvpn.fudan.edu.cn"
 LOGIN_BUTTON = re.compile(r"^(立即登录|登\s*录|Sign in|Log in|Login)$", re.I)
 GRADE_HEADERS = ("课程代码", "课程名称", "绩点", "成绩", "学分", "学习起止时间", "考试性质")
 
 
 class UISSessionError(RuntimeError):
     """The identity provider rejected the current login session."""
+
+
+@dataclass(frozen=True)
+class PortalRoute:
+    entry: str = ENTRY
+    vpn_grade_app: str | None = None
+    vpn_idp: str | None = None
+
+    def is_grade_app(self, url: str) -> bool:
+        if _is_grade_app(url):
+            return True
+        return self.vpn_grade_app is not None and url.startswith(self.vpn_grade_app)
+
+    def is_idp(self, url: str) -> bool:
+        return _host_is(url, IDP_HOST) or (self.vpn_idp is not None and url.startswith(self.vpn_idp + "/"))
 
 # Read rendered results after the app finishes loading. The portal itself
 # handles session state and sends the grade request using its normal client.
@@ -82,12 +100,14 @@ def _read_auth_result(auth_response) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-def _describe_login_failure(page, auth_status: dict[str, int], auth_result: dict | None = None) -> str:
+def _describe_login_failure(
+    page, auth_status: dict[str, int], auth_result: dict | None = None, *, route: PortalRoute = PortalRoute(),
+) -> str:
     auth_result = auth_result or {}
     if auth_result.get("second"):
         return "UIS 返回了第二步认证要求。请在学校登录页完成这一认证步骤。"
 
-    if not _host_is(page.url, IDP_HOST):
+    if not route.is_idp(page.url):
         return "UIS 提交后未到达研究生成绩页。"
     prompts = (
         (
@@ -122,11 +142,16 @@ def _describe_login_failure(page, auth_status: dict[str, int], auth_result: dict
     return "UIS 提交后未进入研究生成绩页。" + (f" 已观察到：{', '.join(details)}。" if details else "")
 
 
-def _sign_in(page, *, headed: bool) -> None:
-    page.goto(f"{ENTRY}{ROUTE}", wait_until="domcontentloaded", timeout=60_000)
-    if _is_grade_app(page.url):
+def _sign_in(page, *, headed: bool, route: PortalRoute = PortalRoute()) -> None:
+    response = page.goto(f"{route.entry}{ROUTE}", wait_until="domcontentloaded", timeout=60_000)
+    if response is not None and response.status >= 400:
+        raise RuntimeError(f"研究生成绩入口返回 HTTP {response.status}。")
+    if route.is_grade_app(page.url):
+        print("[成绩页] 已进入研究生成绩应用。", flush=True)
         return
-    if not _host_is(page.url, IDP_HOST):
+    if _host_is(page.url, VPN_HOST) and urlsplit(page.url).path.startswith("/login"):
+        raise UISSessionError("WebVPN 打开成绩页时返回登录入口。")
+    if not route.is_idp(page.url):
         raise RuntimeError("研究生成绩入口未跳转到复旦 UIS。")
 
     username = page.locator('input[autocomplete="username"]:visible')
@@ -147,7 +172,7 @@ def _sign_in(page, *, headed: bool) -> None:
 
     def record_auth_response(response):
         nonlocal auth_response
-        if _host_is(response.url, IDP_HOST):
+        if route.is_idp(response.url):
             endpoint = urlsplit(response.url).path.rsplit("/", 1)[-1]
             if endpoint in {"authExecute", "authnEngine"}:
                 auth_status[endpoint] = response.status
@@ -156,7 +181,7 @@ def _sign_in(page, *, headed: bool) -> None:
 
     page.on("response", record_auth_response)
     if username.is_visible() and password.is_visible() and config.STUDENT_ID and config.PASSWORD:
-        if not _host_is(page.url, IDP_HOST):
+        if not route.is_idp(page.url):
             raise RuntimeError("登录页来源发生变化，已停止提交凭据。")
         print("[UIS] 账号登录表单已就绪。", flush=True)
         username.fill(config.STUDENT_ID)
@@ -187,10 +212,10 @@ def _sign_in(page, *, headed: bool) -> None:
     if headed:
         print("在打开的浏览器中完成 UIS 登录或所需验证。", flush=True)
     try:
-        page.wait_for_url(_is_grade_app, wait_until="domcontentloaded", timeout=180_000 if headed else 45_000)
+        page.wait_for_url(route.is_grade_app, wait_until="domcontentloaded", timeout=180_000 if headed else 45_000)
     except BrowserTimeout:
         auth_result = _read_auth_result(auth_response)
-        message = _describe_login_failure(page, auth_status, auth_result)
+        message = _describe_login_failure(page, auth_status, auth_result, route=route)
         server_message = auth_result.get("message")
         if str(auth_result.get("code")) == "4005" and not auth_result.get("second") and isinstance(server_message, str):
             if re.search(r"会话|\bsession\b", server_message, re.I):
@@ -201,14 +226,62 @@ def _sign_in(page, *, headed: bool) -> None:
     print("[UIS] 已进入研究生成绩应用。", flush=True)
 
 
+def _vpn_cookies(jar) -> list[dict]:
+    cookies = []
+    for cookie in jar:
+        if cookie.domain.lstrip(".") not in {VPN_HOST, IDP_HOST, "fudan.edu.cn"} or cookie.is_expired():
+            continue
+        browser_cookie = {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain,
+            "path": cookie.path or "/",
+            "secure": cookie.secure,
+            "httpOnly": cookie.has_nonstandard_attr("HttpOnly"),
+        }
+        if cookie.expires is not None:
+            browser_cookie["expires"] = cookie.expires
+        same_site = cookie.get_nonstandard_attr("SameSite")
+        if isinstance(same_site, str) and same_site.capitalize() in {"Strict", "Lax", "None"}:
+            browser_cookie["sameSite"] = same_site.capitalize()
+        cookies.append(browser_cookie)
+    return cookies
+
+
+def _open_webvpn(page) -> PortalRoute:
+    from requests.exceptions import RequestException
+    from src.webvpn import WebVPNSession, WebVPNSessionCold, get_vpn_url
+
+    vpn = WebVPNSession()
+    try:
+        vpn.session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
+        vpn.login()
+        vpn.ensure_portal_ready()
+        page.context.add_cookies(_vpn_cookies(vpn.session.cookies))
+    except WebVPNSessionCold:
+        raise UISSessionError("WebVPN 会话尚未就绪。") from None
+    except RequestException:
+        raise RuntimeError("WebVPN 网络请求失败。") from None
+    finally:
+        vpn.session.close()
+    print("[WebVPN] 官方门户已验证，打开研究生成绩页。", flush=True)
+    return PortalRoute(
+        entry=get_vpn_url(ENTRY),
+        vpn_grade_app=get_vpn_url(f"https://{HOST}{APP_PATH}"),
+        vpn_idp=get_vpn_url(config.IDP_BASE),
+    )
+
+
 def fetch_transcript(*, headed: bool = False) -> dict:
+    use_webvpn = not headed and os.environ.get("GRADUATE_USE_WEBVPN") == "1"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=not headed)
         try:
             for attempt in range(2):
                 page = browser.new_page(locale="zh-CN", viewport={"width": 1440, "height": 1050})
                 try:
-                    _sign_in(page, headed=headed)
+                    route = _open_webvpn(page) if use_webvpn else PortalRoute()
+                    _sign_in(page, headed=headed, route=route)
                     break
                 except UISSessionError:
                     if headed or attempt:
@@ -221,7 +294,7 @@ def fetch_transcript(*, headed: bool = False) -> dict:
                 result = page.wait_for_function(READ_TRANSCRIPT, arg=list(GRADE_HEADERS), timeout=60_000)
             except BrowserTimeout:
                 raise RuntimeError("已进入研究生成绩应用，但未读到成绩表。请用 --headed --check 确认页面是否正常打开。") from None
-            if not _is_grade_app(page.url):
+            if not route.is_grade_app(page.url):
                 raise RuntimeError("成绩页来源发生变化，已停止读取。")
             return result.json_value()
         finally:

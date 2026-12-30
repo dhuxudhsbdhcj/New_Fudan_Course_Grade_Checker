@@ -140,6 +140,10 @@ def get_ordinary_url(vpn_url: str) -> str:
     return original
 
 
+class WebVPNSessionCold(RuntimeError):
+    """The gateway has not picked up the authenticated session yet."""
+
+
 class WebVPNSession:
     """An authenticated WebVPN session.
 
@@ -218,6 +222,18 @@ class WebVPNSession:
         kwargs.setdefault("timeout", 30)
         return self.session.post(url, **kwargs)
 
+    def ensure_portal_ready(self) -> None:
+        """Wait for the authenticated portal to answer on the active route."""
+        for attempt in range(3):
+            response = self.session.get(
+                config.WEBVPN_BASE + "/", allow_redirects=False, timeout=15,
+            )
+            if response.status_code == 200 and "/login" not in response.headers.get("Location", ""):
+                return
+            if attempt < 2:
+                time.sleep(2)
+        raise WebVPNSessionCold("WebVPN session cold — re-login needed")
+
     def authenticate_grade(self, student_id: str = None, password: str = None) -> bool:
         """SSO into fdjwgl *through* WebVPN, after :meth:`login` established
         the gateway session.
@@ -249,16 +265,7 @@ class WebVPNSession:
         # backend is a transient routing miss and not worth a full re-login.
         # If still cold after those tries, signal ``login_with_retry`` to
         # re-authenticate.
-        for _ in range(3):
-            warmup = self.session.get(
-                config.WEBVPN_BASE + "/", allow_redirects=False, timeout=15,
-            )
-            loc = warmup.headers.get("Location") or ""
-            if warmup.status_code == 200 and "/login" not in loc:
-                break
-            time.sleep(2)
-        else:
-            raise RuntimeError("WebVPN session cold — re-login needed")
+        self.ensure_portal_ready()
 
         print("[grade/1] Triggering fdjwgl SSO redirect...")
         resp = self.session.get(
@@ -484,6 +491,8 @@ class WebVPNSession:
         data = resp.json()
         if str(data.get("code")) != "200":
             raise RuntimeError(f"Authentication failed (code={data.get('code')})")
+        if data.get("second"):
+            raise RuntimeError("WebVPN UIS requires interactive verification")
         login_token = data.get("loginToken", "")
         if not login_token:
             raise RuntimeError("No loginToken in response")
