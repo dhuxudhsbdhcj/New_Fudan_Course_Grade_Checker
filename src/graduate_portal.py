@@ -83,9 +83,13 @@ def _describe_login_failure(page, auth_status: dict[str, int], auth_response=Non
     if not _host_is(page.url, IDP_HOST):
         return "UIS 提交后未到达研究生成绩页。"
     prompts = (
-        (r"密码错误|账号或密码错误|学工号或密码错误|Incorrect password", "UIS 提示账号或密码有误，请核对 GitHub Secrets。"),
+        (
+            r"密码.{0,6}(?:错误|有误|不正确|不匹配)|(?:账号|学工号|用户名|账户).{0,5}(?:不存在|错误)|incorrect password|invalid credentials",
+            "UIS 提示账号或密码有误，请核对 GitHub Secrets。",
+        ),
         (r"不允许进行认证|无应用访问权限|无可用认证方式", "UIS 当前网络或身份不允许完成认证。"),
-        (r"选择认证方式|请选择以下认证|二次认证|二级认证|加强认证|多因素认证|安全验证|滑动图形验证码|请输入.{0,5}验证码", "UIS 页面要求选择认证方式或完成交互验证。"),
+        (r"选择认证方式|请选择以下认证|二次认证|二级认证|加强认证|多因素认证|安全验证|滑动图形验证码|请输入.{0,5}验证码|图形验证码.{0,5}(?:错误|失败)|captcha", "UIS 页面要求选择认证方式或完成交互验证。"),
+        (r"账号.{0,6}锁定|账户.{0,6}锁定|尝试.{0,6}次数.{0,6}超|too many attempts", "UIS 提示账号被暂时锁定或尝试次数过多。"),
     )
     server_message = auth_result.get("message")
     for pattern, message in prompts:
@@ -96,6 +100,18 @@ def _describe_login_failure(page, auth_status: dict[str, int], auth_response=Non
     code = str(auth_result.get("code", ""))
     if re.fullmatch(r"-?\d{1,5}", code):
         details.append(f"UIS 结果码 {code}")
+    if isinstance(server_message, str):
+        categories = (
+            (r"密码|凭据|password|credential", "密码"),
+            (r"学工号|账号|账户|用户名|account|username", "账号"),
+            (r"验证码|图形验证|captcha|verification code", "验证码"),
+            (r"网络|地址|地域|异地|network|location|\bIP\b", "网络"),
+            (r"会话|过期|失效|超时|session|expir|timeout", "会话"),
+            (r"失败|拒绝|failed|denied", "认证失败"),
+        )
+        hints = [label for pattern, label in categories if re.search(pattern, server_message, re.I)]
+        if hints:
+            details.append(f"响应涉及 {'、'.join(hints)}")
     return "UIS 提交后未进入研究生成绩页。" + (f" 已观察到：{', '.join(details)}。" if details else "")
 
 
