@@ -20,14 +20,25 @@ GRADE_HEADERS = ("课程代码", "课程名称", "绩点", "成绩", "学分", "
 # handles session state and sends the grade request using its normal client.
 READ_TRANSCRIPT = """(headers) => {
     const clean = (text) => text.replace(/\\s+/g, ' ').trim();
+    const visible = (element) => element.getClientRects().length &&
+        getComputedStyle(element).visibility === 'visible' && element.getBoundingClientRect().width > 0;
     const readRows = (table) => [...table.querySelectorAll('tr, [role=row]')]
-        .filter((row) => row.getClientRects().length)
+        .filter(visible)
         .map((row) => [...row.querySelectorAll(':scope > th, :scope > td, :scope > [role=cell], :scope > [role=columnheader], :scope > [role=gridcell]')]
+            .filter(visible)
             .map((cell) => clean(cell.innerText || '')));
+    const readGrades = (header, rows, region) => {
+        const columns = headers.map((label) => header.indexOf(label));
+        if (columns.includes(-1)) return null;
+        const entries = rows.filter((row) => row.length === header.length && row[columns[0]] && row[columns[1]])
+            .map((row) => columns.map((column) => row[column]));
+        const empty = /暂无(?:成绩|数据)|没有(?:成绩|数据)|无符合条件的(?:成绩|数据)/.test(region.innerText);
+        return entries.length || empty ? entries : null;
+    };
     let grades = null;
     let gpa = null;
     for (const table of document.querySelectorAll('table, [role=table], [role=grid]')) {
-        if (!table.getClientRects().length) continue;
+        if (!visible(table)) continue;
         const rows = readRows(table);
         const gpaHeader = rows.find((row) => row.includes('所有有效课程平均绩点'));
         const gpaIndex = gpaHeader?.indexOf('所有有效课程平均绩点') ?? -1;
@@ -35,13 +46,13 @@ READ_TRANSCRIPT = """(headers) => {
             gpa = rows.find((row) => row[0] === '总绩点')?.[gpaIndex] || null;
         }
         const headerRow = rows.findIndex((row) => headers.every((header) => row.includes(header)));
-        if (headerRow < 0) continue;
-        const columns = headers.map((header) => rows[headerRow].indexOf(header));
-        const entries = rows.slice(headerRow + 1)
-            .filter((row) => row.length > Math.max(...columns) && row[columns[0]] && row[columns[1]])
-            .map((row) => columns.map((column) => row[column]));
-        if (entries.length || /暂无(?:成绩|数据)|没有(?:成绩|数据)|无符合条件的(?:成绩|数据)/.test(table.innerText)) {
-            grades = entries;
+        if (headerRow >= 0) {
+            grades = readGrades(rows[headerRow], rows.slice(headerRow + 1), table) ?? grades;
+        } else if (table.matches('.jqx-grid[role=grid]')) {
+            // jqxGrid renders a separate header and may include hidden copies of columns.
+            const header = [...table.querySelectorAll('.jqx-grid-header [role=columnheader]')]
+                .filter(visible).map((cell) => clean(cell.innerText || ''));
+            grades = readGrades(header, rows, table) ?? grades;
         }
     }
     return grades === null ? false : {grades, gpa};
@@ -57,19 +68,35 @@ def _is_grade_app(url: str) -> bool:
     return _host_is(url, HOST) and urlsplit(url).path.startswith(APP_PATH)
 
 
-def _describe_login_failure(page, auth_status: dict[str, int]) -> str:
+def _describe_login_failure(page, auth_status: dict[str, int], auth_response=None) -> str:
+    auth_result = {}
+    if auth_response is not None:
+        try:
+            body = auth_response.json()
+        except (ValueError, BrowserError):
+            body = None
+        if isinstance(body, dict):
+            auth_result = body
+    if auth_result.get("second"):
+        return "UIS 返回了第二步认证要求。请在学校登录页完成这一认证步骤。"
+
     if not _host_is(page.url, IDP_HOST):
         return "UIS 提交后未到达研究生成绩页。"
     prompts = (
         (r"密码错误|账号或密码错误|学工号或密码错误|Incorrect password", "UIS 提示账号或密码有误，请核对 GitHub Secrets。"),
         (r"不允许进行认证|无应用访问权限|无可用认证方式", "UIS 当前网络或身份不允许完成认证。"),
-        (r"选择认证方式|二次认证|多因素认证|安全验证|请输入.{0,5}验证码", "UIS 页面要求选择认证方式或完成交互验证。"),
+        (r"选择认证方式|请选择以下认证|二次认证|二级认证|加强认证|多因素认证|安全验证|滑动图形验证码|请输入.{0,5}验证码", "UIS 页面要求选择认证方式或完成交互验证。"),
     )
+    server_message = auth_result.get("message")
     for pattern, message in prompts:
-        if page.get_by_text(re.compile(pattern, re.I)).filter(visible=True).count():
+        if (isinstance(server_message, str) and re.search(pattern, server_message, re.I)) or \
+                page.get_by_text(re.compile(pattern, re.I)).filter(visible=True).count():
             return message
-    stages = ", ".join(f"{name} HTTP {status}" for name, status in auth_status.items())
-    return "UIS 提交后未进入研究生成绩页。" + (f" 已观察到：{stages}。" if stages else "")
+    details = [f"{name} HTTP {status}" for name, status in auth_status.items()]
+    code = str(auth_result.get("code", ""))
+    if re.fullmatch(r"-?\d{1,5}", code):
+        details.append(f"UIS 结果码 {code}")
+    return "UIS 提交后未进入研究生成绩页。" + (f" 已观察到：{', '.join(details)}。" if details else "")
 
 
 def _sign_in(page, *, headed: bool) -> None:
@@ -93,12 +120,16 @@ def _sign_in(page, *, headed: bool) -> None:
             raise RuntimeError("UIS 未显示完整的账号登录表单。可用 --headed 检查页面。") from None
 
     auth_status = {}
+    auth_response = None
 
     def record_auth_response(response):
+        nonlocal auth_response
         if _host_is(response.url, IDP_HOST):
             endpoint = urlsplit(response.url).path.rsplit("/", 1)[-1]
             if endpoint in {"authExecute", "authnEngine"}:
                 auth_status[endpoint] = response.status
+            if endpoint == "authExecute":
+                auth_response = response
 
     page.on("response", record_auth_response)
     if username.is_visible() and password.is_visible() and config.STUDENT_ID and config.PASSWORD:
@@ -128,7 +159,7 @@ def _sign_in(page, *, headed: bool) -> None:
     try:
         page.wait_for_url(_is_grade_app, wait_until="domcontentloaded", timeout=180_000 if headed else 45_000)
     except BrowserTimeout:
-        raise RuntimeError(_describe_login_failure(page, auth_status)) from None
+        raise RuntimeError(_describe_login_failure(page, auth_status, auth_response)) from None
     finally:
         page.remove_listener("response", record_auth_response)
     print("[UIS] 已进入研究生成绩应用。", flush=True)

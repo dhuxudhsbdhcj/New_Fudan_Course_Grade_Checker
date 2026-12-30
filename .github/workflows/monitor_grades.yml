@@ -4,7 +4,17 @@ on:
   schedule:
     # Runs every hour
     - cron: '0 * * * *'
-  workflow_dispatch: # Allows manual triggering of the workflow
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Monitor grades, check UIS and the grade page, or send a test email'
+        type: choice
+        options:
+          - monitor
+          - check
+          - email-test
+        default: monitor
+        required: true
 
 concurrency:
   group: graduate-grades-${{ github.ref }}
@@ -29,20 +39,37 @@ jobs:
       with:
         python-version: '3.12'
 
+    - name: Send test email
+      if: github.event_name == 'workflow_dispatch' && inputs.mode == 'email-test'
+      env:
+        StuId: ${{ secrets.STUDENT_ID }}
+        QQ_SMTP: ${{ secrets.QQ_SMTP_AUTH_CODE }}
+        QQ_EMAIL_SENDER: ${{ secrets.QQ_EMAIL_SENDER }}
+      run: python -m src.emailer --test
+
     - name: Install dependencies
+      if: inputs.mode != 'email-test'
       run: |
         python -m pip install playwright cryptography
         python -m playwright install --with-deps chromium
 
     - name: Run grade crawler
+      if: inputs.mode != 'email-test'
       env:
         StuId: ${{ secrets.STUDENT_ID }}
         UISPsw: ${{ secrets.UIS_PASSWORD }}
         QQ_SMTP: ${{ secrets.QQ_SMTP_AUTH_CODE }}
         QQ_EMAIL_SENDER: ${{ secrets.QQ_EMAIL_SENDER }}
-      run: python crawl_graduate_grades.py
+        MONITOR_MODE: ${{ inputs.mode }}
+      run: |
+        if [ "$MONITOR_MODE" = "check" ]; then
+          python crawl_graduate_grades.py --check
+        else
+          python crawl_graduate_grades.py
+        fi
 
     - name: Commit and push changes (only if grades changed)
+      if: github.event_name != 'workflow_dispatch' || inputs.mode == 'monitor'
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"

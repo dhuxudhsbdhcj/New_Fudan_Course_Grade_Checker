@@ -6,6 +6,8 @@
 
 GitHub Actions 使用现有的 `STUDENT_ID`、`UIS_PASSWORD`、`QQ_EMAIL_SENDER` 和 `QQ_SMTP_AUTH_CODE`。提交文件以后，在 **Actions → Fudan Graduate Grades Monitor → Run workflow** 从默认分支启动一次。工作流需要仓库的写入权限来保存 `graduate_grades_encrypted.json`。
 
+手动运行时，`monitor` 监控成绩，`check` 验证登录和成绩页读取，`email-test` 发送一封测试邮件。测试邮件仅使用学号和 QQ 邮箱配置。
+
 如需在本机先验证，安装依赖并打开浏览器，按学校页面提示完成登录。
 
 ```powershell

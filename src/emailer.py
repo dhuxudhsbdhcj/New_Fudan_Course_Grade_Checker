@@ -6,7 +6,9 @@ smtplib boilerplate.  All sender / recipient / auth defaults come from
 (``QQ_EMAIL_SENDER``, ``QQ_SMTP``).
 """
 
+import argparse
 import smtplib
+import ssl
 from email.header import Header
 from email.mime.text import MIMEText
 
@@ -42,11 +44,28 @@ def send_email(
     message["Subject"] = Header(subject)
 
     try:
-        with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT) as smtp:
+        with smtplib.SMTP_SSL(
+            config.SMTP_HOST, config.SMTP_PORT, context=ssl.create_default_context(), timeout=25,
+        ) as smtp:
             smtp.login(sender_email, smtp_auth_code)
             smtp.sendmail(sender_email, recipient_email, message.as_string())
-        print(f"[+] Email sent to {recipient_email}")
+        print("[+] Email sent (accepted by the SMTP server).")
         return True
     except Exception as e:
         print(f"[-] Email send failed: {e}")
         return False
+
+
+def test_email() -> int:
+    parser = argparse.ArgumentParser(description="Send one test email using the configured QQ SMTP account.")
+    parser.add_argument("--test", action="store_true", required=True)
+    parser.parse_args()
+    sent = send_email(
+        "【测试】复旦研究生成绩监控",
+        "这是一封复旦研究生成绩监控的测试邮件。收到此信说明 QQ 邮箱可以向你的复旦学邮发送通知。",
+    )
+    return 0 if sent else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(test_email())
