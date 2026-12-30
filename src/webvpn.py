@@ -144,6 +144,18 @@ class WebVPNSessionCold(RuntimeError):
     """The gateway has not picked up the authenticated session yet."""
 
 
+class WebVPNBrowserSignIn(RuntimeError):
+    """The application needs the standard browser sign-in flow."""
+
+
+class WebVPNAppAuthError(RuntimeError):
+    def __init__(self, result: dict):
+        self.result = result
+        code = str(result.get("code", ""))
+        detail = f"（结果码 {code}）" if re.fullmatch(r"-?\d{1,5}", code) else ""
+        super().__init__(f"应用的 UIS 登录未完成{detail}。")
+
+
 class WebVPNSession:
     """An authenticated WebVPN session.
 
@@ -235,17 +247,15 @@ class WebVPNSession:
         raise WebVPNSessionCold("WebVPN session cold — re-login needed")
 
     def authenticate_grade(self, student_id: str = None, password: str = None) -> bool:
-        """SSO into fdjwgl *through* WebVPN, after :meth:`login` established
-        the gateway session.
+        """Keep the original undergraduate entry point."""
+        return self.authenticate_application(
+            config.GRADE_HOME_URL, config.GRADE_BASE, student_id, password, verify_policy=False,
+        )
 
-        fdjwgl has no CAS bootstrap endpoint of its own (unlike iCourse's
-        ``casapi``), so we trigger its SSO by hitting the grade-sheet URL:
-        fdjwgl bounces to its ``/student/sso/login`` → IDP
-        ``authenticate`` → IDP SPA landing page, all rewritten by the VPN
-        gateway.  We grab ``lck`` from that chain, run the IDP steps with
-        ``entityId=fdjwgl``, and follow the resulting ticket back into
-        fdjwgl — planting its session cookie on the way.
-        """
+    def authenticate_application(
+        self, entry: str, entity_id: str, student_id: str = None, password: str = None, *, verify_policy: bool = True,
+    ) -> bool:
+        """Complete an application's ordinary CAS sign-in in the WebVPN session."""
         student_id = student_id or config.STUDENT_ID
         password = password or config.PASSWORD
         if not student_id or not password:
@@ -254,8 +264,8 @@ class WebVPNSession:
                 "Set StuId and UISPsw environment variables."
             )
 
-        entity_id = config.GRADE_BASE
         idp_vpn_base = get_vpn_url(config.IDP_BASE)
+        app_vpn_base = get_vpn_url(entity_id)
 
         # Pre-flight: the WebVPN gateway is load-balanced (the ``route``
         # cookie) and a newly authenticated session may land on a backend
@@ -267,57 +277,49 @@ class WebVPNSession:
         # re-authenticate.
         self.ensure_portal_ready()
 
-        print("[grade/1] Triggering fdjwgl SSO redirect...")
-        resp = self.session.get(
-            get_vpn_url(config.GRADE_HOME_URL),
-            allow_redirects=True, timeout=90,
-        )
+        print("[应用 SSO] 请求学校登录入口。", flush=True)
+        resp = self.get(entry, allow_redirects=True, timeout=45)
         lck = _extract_lck(resp)
         if not lck:
-            raise RuntimeError(
-                "Failed to extract lck from fdjwgl SSO redirect "
-                f"(final URL: {resp.url[:120]})"
-            )
-        print("    lck: OK")
+            if resp.ok and resp.url.startswith(app_vpn_base + "/"):
+                return True
+            raise WebVPNBrowserSignIn("应用未返回可用的 UIS 登录入口。")
+        if resp.url.startswith(idp_vpn_base + "/"):
+            idp_base, origin = idp_vpn_base, config.WEBVPN_BASE
+        elif resp.url.startswith(config.IDP_BASE + "/"):
+            idp_base = origin = config.IDP_BASE
+        else:
+            raise WebVPNBrowserSignIn("应用未到达官方 UIS 登录页。")
+        headers = {"Referer": f"{idp_base}/ac/", "Origin": origin}
 
-        print("[grade/2] Querying auth methods (via VPN)...")
-        url = get_vpn_url(f"{config.IDP_BASE}/idp/authn/queryAuthMethods")
         resp = self.session.post(
-            url,
+            f"{idp_base}/idp/authn/queryAuthMethods",
             json={"lck": lck, "entityId": entity_id},
-            headers={
-                "Content-Type": "application/json",
-                "Referer": f"{idp_vpn_base}/ac/",
-                "Origin": config.WEBVPN_BASE,
-            },
-            timeout=60,
+            headers=headers, timeout=30,
         )
+        resp.raise_for_status()
         data = resp.json()
         request_type = data.get("requestType", "chain_type")
         auth_chain_code = ""
-        for method in data.get("data", []):
+        for method in (data.get("data") or []):
             if method.get("moduleCode") == "userAndPwd":
                 auth_chain_code = method.get("authChainCode", "")
                 break
         if not auth_chain_code:
-            raise RuntimeError("No authChainCode for fdjwgl")
-        print("    authChainCode: OK")
+            raise RuntimeError("UIS 未为此应用提供学号密码登录。")
+        if verify_policy:
+            self._verify_application_policy(idp_base, headers, student_id, auth_chain_code)
 
-        print("[grade/3] Getting RSA public key (via VPN)...")
-        url = get_vpn_url(f"{config.IDP_BASE}/idp/authn/getJsPublicKey")
         resp = self.session.get(
-            url, headers={"Referer": f"{idp_vpn_base}/ac/"}, timeout=60,
+            f"{idp_base}/idp/authn/getJsPublicKey", headers=headers, timeout=30,
         )
+        resp.raise_for_status()
         pub_key_b64 = resp.json().get("data", "")
         if not pub_key_b64:
-            raise RuntimeError("Failed to get public key via VPN")
-        print("    Got RSA public key")
-
-        print("[grade/4] Encrypting password...")
+            raise RuntimeError("无法读取应用 UIS 的登录公钥。")
         encrypted_password = self._encrypt_password(password, pub_key_b64)
 
-        print("[grade/5] Executing authentication (via VPN)...")
-        url = get_vpn_url(f"{config.IDP_BASE}/idp/authn/authExecute")
+        print("[应用 SSO] 按学校流程验证账号。", flush=True)
         payload = {
             "authModuleCode": "userAndPwd",
             "authChainCode": auth_chain_code,
@@ -331,52 +333,60 @@ class WebVPNSession:
             },
         }
         resp = self.session.post(
-            url, json=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Referer": f"{idp_vpn_base}/ac/",
-                "Origin": config.WEBVPN_BASE,
-            },
-            timeout=60,
+            f"{idp_base}/idp/authn/authExecute", json=payload, headers=headers, timeout=30,
         )
+        resp.raise_for_status()
         data = resp.json()
         if str(data.get("code")) != "200":
-            raise RuntimeError(f"fdjwgl SSO auth failed (code={data.get('code')})")
+            raise WebVPNAppAuthError(data)
+        if data.get("second"):
+            raise RuntimeError("应用 UIS 要求第二步认证。请在学校登录页完成。")
         login_token = data.get("loginToken", "")
         if not login_token:
-            raise RuntimeError("No loginToken in fdjwgl SSO response")
-        print("    loginToken: OK")
+            raise RuntimeError("应用 UIS 未返回登录结果。")
 
-        print("[grade/6] Getting CAS ticket (via VPN)...")
-        url = get_vpn_url(f"{config.IDP_BASE}/idp/authCenter/authnEngine")
         resp = self.session.post(
-            url, data={"loginToken": login_token},
-            headers={
-                "Referer": f"{idp_vpn_base}/ac/",
-                "Origin": config.WEBVPN_BASE,
-            },
-            timeout=60,
+            f"{idp_base}/idp/authCenter/authnEngine", data={"loginToken": login_token},
+            headers=headers, timeout=30,
         )
+        resp.raise_for_status()
         html = resp.text
         match = re.search(r'locationValue\s*=\s*"([^"]*ticket=[^"]*)"', html)
         if not match:
             match = re.search(r'(https?://[^\s"\'<>]*ticket=[^\s"\'<>]*)', html)
         if not match:
-            raise RuntimeError(
-                f"Failed to extract fdjwgl ticket URL (len={len(html)})"
-            )
-        # locationValue targets fdjwgl directly; the VPN gateway may have
-        # already rewritten it, otherwise convert it ourselves.
+            raise RuntimeError("UIS 未返回应用的 CAS 回跳地址。")
         ticket_url = html_mod.unescape(match.group(1))
-        if not ticket_url.startswith(config.WEBVPN_BASE):
+        if ticket_url.startswith(entity_id + "/"):
             ticket_url = get_vpn_url(ticket_url)
-        print("    Ticket extracted.")
-
-        print("[grade/7] Following ticket into fdjwgl (via VPN)...")
-        resp = self.session.get(ticket_url, allow_redirects=True, timeout=90)
-        print(f"    Status: {resp.status_code}")
-        print("[*] fdjwgl SSO successful via WebVPN!")
+        if not ticket_url.startswith(app_vpn_base + "/"):
+            raise RuntimeError("UIS 返回的 CAS 回跳地址与此应用不符。")
+        reply = self.get_raw(ticket_url, allow_redirects=True, timeout=45)
+        reply.raise_for_status()
+        if verify_policy and not reply.url.startswith(app_vpn_base + "/"):
+            raise WebVPNBrowserSignIn("UIS 回跳未到达研究生应用。")
+        print("[应用 SSO] 应用已接受学校登录票据。", flush=True)
         return True
+
+    def _verify_application_policy(self, idp_base: str, headers: dict, student_id: str, chain_code: str) -> None:
+        reply = self.session.post(
+            f"{idp_base}/idp/authn/verifyCodeIsNeed",
+            json={"lang": "zh", "loginName": student_id, "chainCode": chain_code, "authModuleCode": "userAndPwd"},
+            headers=headers, timeout=20,
+        )
+        if not reply.ok:
+            raise WebVPNBrowserSignIn("UIS 未返回账号验证要求。")
+        try:
+            policy = reply.json()
+        except ValueError:
+            raise WebVPNBrowserSignIn("UIS 未返回可读取的账号验证要求。") from None
+        if isinstance(policy, dict) and isinstance(policy.get("data"), dict):
+            policy = policy["data"]
+        required = policy.get("result") if isinstance(policy, dict) else None
+        if required is True:
+            raise RuntimeError("应用 UIS 要求交互验证码。请在学校登录页完成。")
+        if required is not False:
+            raise WebVPNBrowserSignIn("UIS 未明确返回图形验证要求。")
 
     # ── IDP login steps (direct to id.fudan.edu.cn, no VPN) ──────────────
 

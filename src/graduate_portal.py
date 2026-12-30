@@ -271,13 +271,22 @@ def _vpn_cookies(jar) -> list[dict]:
 
 def _open_webvpn(page) -> PortalRoute:
     from requests.exceptions import RequestException
-    from src.webvpn import WebVPNSession, WebVPNSessionCold, get_vpn_url
+    from src.webvpn import (
+        WebVPNAppAuthError, WebVPNBrowserSignIn, WebVPNSession, WebVPNSessionCold, get_vpn_url,
+    )
 
     vpn = WebVPNSession()
     try:
         vpn.session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
         vpn.login()
-        vpn.ensure_portal_ready()
+        try:
+            vpn.authenticate_application(ENTRY, f"https://{HOST}")
+        except WebVPNBrowserSignIn as error:
+            print(f"[应用 SSO] {error} 使用学校的浏览器登录页。", flush=True)
+        except WebVPNAppAuthError as error:
+            if _is_session_rejection(error.result):
+                raise UISSessionError("研究生应用的 UIS 会话失效。") from None
+            raise
         page.context.add_cookies(_vpn_cookies(vpn.session.cookies))
     except WebVPNSessionCold:
         raise UISSessionError("WebVPN 会话尚未就绪。") from None
