@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 import re
+import time
 from urllib.parse import urlsplit
 
 from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
@@ -100,6 +101,15 @@ def _read_auth_result(auth_response) -> dict:
     return body if isinstance(body, dict) else {}
 
 
+def _is_session_rejection(result: dict) -> bool:
+    message = result.get("message")
+    if str(result.get("code")) != "4005" or result.get("second") or not isinstance(message, str):
+        return False
+    if re.search(r"密码|凭据|学工号|用户名|验证码|锁定|password|credential|username|captcha|locked", message, re.I):
+        return False
+    return bool(re.search(r"会话|过期|失效|超时|\bsession\b|expired|timed out", message, re.I))
+
+
 def _describe_login_failure(
     page, auth_status: dict[str, int], auth_result: dict | None = None, *, route: PortalRoute = PortalRoute(),
 ) -> str:
@@ -193,21 +203,34 @@ def _sign_in(page, *, headed: bool, route: PortalRoute = PortalRoute()) -> None:
                 raise RuntimeError("UIS 要求交互验证。请在本机用 --headed 完成登录后检查。")
         else:
             login = page.get_by_role("button", name=LOGIN_BUTTON).first
+            submitted = False
             try:
-                if login.is_visible():
-                    login.click(timeout=10_000)
-                else:
-                    login_label = page.get_by_text(LOGIN_BUTTON).filter(visible=True).first
-                    if login_label.is_visible():
-                        login_label.click(timeout=10_000)
+                with page.expect_response(
+                    lambda response: route.is_idp(response.url)
+                    and urlsplit(response.url).path.endswith("/authn/authExecute"),
+                    timeout=15_000,
+                ):
+                    if login.is_visible():
+                        login.click(timeout=10_000)
                     else:
-                        password.press("Enter", timeout=10_000)
+                        login_label = page.get_by_text(LOGIN_BUTTON).filter(visible=True).first
+                        if login_label.is_visible():
+                            login_label.click(timeout=10_000)
+                        else:
+                            password.press("Enter", timeout=10_000)
+                    submitted = True
             except BrowserTimeout:
-                if not headed:
+                if not headed and not submitted:
                     if verification.count() or slider.count():
                         raise RuntimeError("UIS 要求交互验证。请在本机用 --headed 完成登录后检查。") from None
                     raise RuntimeError("UIS 登录表单已填写，页面未允许提交登录。") from None
             print("[UIS] 已操作登录表单，等待成绩页。", flush=True)
+            if not headed:
+                result = _read_auth_result(auth_response)
+                if _is_session_rejection(result):
+                    raise UISSessionError(_describe_login_failure(page, auth_status, result, route=route))
+                if result.get("second"):
+                    raise RuntimeError("UIS 要求第二步认证。请在学校登录页完成。")
 
     if headed:
         print("在打开的浏览器中完成 UIS 登录或所需验证。", flush=True)
@@ -216,10 +239,8 @@ def _sign_in(page, *, headed: bool, route: PortalRoute = PortalRoute()) -> None:
     except BrowserTimeout:
         auth_result = _read_auth_result(auth_response)
         message = _describe_login_failure(page, auth_status, auth_result, route=route)
-        server_message = auth_result.get("message")
-        if str(auth_result.get("code")) == "4005" and not auth_result.get("second") and isinstance(server_message, str):
-            if re.search(r"会话|\bsession\b", server_message, re.I):
-                raise UISSessionError(message) from None
+        if _is_session_rejection(auth_result):
+            raise UISSessionError(message) from None
         raise RuntimeError(message) from None
     finally:
         page.remove_listener("response", record_auth_response)
@@ -274,20 +295,22 @@ def _open_webvpn(page) -> PortalRoute:
 
 def fetch_transcript(*, headed: bool = False) -> dict:
     use_webvpn = not headed and os.environ.get("GRADUATE_USE_WEBVPN") == "1"
+    attempts = 4 if use_webvpn else 1 if headed else 2
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=not headed)
         try:
-            for attempt in range(2):
+            for attempt in range(attempts):
                 page = browser.new_page(locale="zh-CN", viewport={"width": 1440, "height": 1050})
                 try:
                     route = _open_webvpn(page) if use_webvpn else PortalRoute()
                     _sign_in(page, headed=headed, route=route)
                     break
-                except UISSessionError:
-                    if headed or attempt:
+                except UISSessionError as error:
+                    if attempt + 1 == attempts:
                         raise
                     page.close()
-                    print("[UIS] 当前登录会话失效，重新建立一次会话。", flush=True)
+                    print(f"[UIS] {error} 重新建立会话（{attempt + 2}/{attempts}）。", flush=True)
+                    time.sleep(2 ** (attempt + 1))
             if urlsplit(page.url).fragment != ROUTE[1:]:
                 page.evaluate("route => { location.hash = route; }", ROUTE)
             try:
