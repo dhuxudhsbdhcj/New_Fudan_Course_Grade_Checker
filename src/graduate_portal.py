@@ -57,6 +57,21 @@ def _is_grade_app(url: str) -> bool:
     return _host_is(url, HOST) and urlsplit(url).path.startswith(APP_PATH)
 
 
+def _describe_login_failure(page, auth_status: dict[str, int]) -> str:
+    if not _host_is(page.url, IDP_HOST):
+        return "UIS 提交后未到达研究生成绩页。"
+    prompts = (
+        (r"密码错误|账号或密码错误|学工号或密码错误|Incorrect password", "UIS 提示账号或密码有误，请核对 GitHub Secrets。"),
+        (r"不允许进行认证|无应用访问权限|无可用认证方式", "UIS 当前网络或身份不允许完成认证。"),
+        (r"选择认证方式|二次认证|多因素认证|安全验证|请输入.{0,5}验证码", "UIS 页面要求选择认证方式或完成交互验证。"),
+    )
+    for pattern, message in prompts:
+        if page.get_by_text(re.compile(pattern, re.I)).filter(visible=True).count():
+            return message
+    stages = ", ".join(f"{name} HTTP {status}" for name, status in auth_status.items())
+    return "UIS 提交后未进入研究生成绩页。" + (f" 已观察到：{stages}。" if stages else "")
+
+
 def _sign_in(page, *, headed: bool) -> None:
     page.goto(f"{ENTRY}{ROUTE}", wait_until="domcontentloaded", timeout=60_000)
     if _is_grade_app(page.url):
@@ -66,19 +81,30 @@ def _sign_in(page, *, headed: bool) -> None:
 
     username = page.locator('input[autocomplete="username"]:visible')
     password = page.locator('input[autocomplete="current-password"]:visible')
-    account_tab = page.get_by_text(re.compile(r"^(账号登录|Account Login)$", re.I)).filter(visible=True).first
-    if not username.is_visible():
-        try:
-            username.or_(account_tab).first.wait_for(timeout=25_000)
-            if not username.is_visible() and account_tab.is_visible():
-                account_tab.click()
-        except BrowserTimeout:
-            if not headed:
-                raise RuntimeError("UIS 未显示账号登录表单。可用 --headed 检查是否需要交互验证。") from None
+    account_tab = page.get_by_text(re.compile(r"^(账号登录|账号密码登录|密码登录|Account Log[ -]?in)$", re.I)).filter(visible=True).first
+    try:
+        username.or_(account_tab).first.wait_for(timeout=25_000)
+        if not username.is_visible():
+            account_tab.click()
+        username.wait_for(timeout=20_000)
+        password.wait_for(timeout=20_000)
+    except BrowserTimeout:
+        if not headed:
+            raise RuntimeError("UIS 未显示完整的账号登录表单。可用 --headed 检查页面。") from None
 
+    auth_status = {}
+
+    def record_auth_response(response):
+        if _host_is(response.url, IDP_HOST):
+            endpoint = urlsplit(response.url).path.rsplit("/", 1)[-1]
+            if endpoint in {"authExecute", "authnEngine"}:
+                auth_status[endpoint] = response.status
+
+    page.on("response", record_auth_response)
     if username.is_visible() and password.is_visible() and config.STUDENT_ID and config.PASSWORD:
         if not _host_is(page.url, IDP_HOST):
             raise RuntimeError("登录页来源发生变化，已停止提交凭据。")
+        print("[UIS] 账号登录表单已就绪。", flush=True)
         username.fill(config.STUDENT_ID)
         password.fill(config.PASSWORD)
         verification = page.get_by_placeholder(re.compile(r"验证码|CAPTCHA|Verification Code", re.I))
@@ -95,13 +121,17 @@ def _sign_in(page, *, headed: bool) -> None:
                     login_label.click()
                 else:
                     password.press("Enter")
+            print("[UIS] 已操作登录表单，等待成绩页。", flush=True)
 
     if headed:
         print("在打开的浏览器中完成 UIS 登录或所需验证。", flush=True)
     try:
         page.wait_for_url(_is_grade_app, wait_until="domcontentloaded", timeout=180_000 if headed else 45_000)
     except BrowserTimeout:
-        raise RuntimeError("UIS 登录未完成。请检查 Secrets，或在本机用 --headed 确认登录要求。") from None
+        raise RuntimeError(_describe_login_failure(page, auth_status)) from None
+    finally:
+        page.remove_listener("response", record_auth_response)
+    print("[UIS] 已进入研究生成绩应用。", flush=True)
 
 
 def fetch_transcript(*, headed: bool = False) -> dict:
@@ -113,7 +143,7 @@ def fetch_transcript(*, headed: bool = False) -> dict:
             if urlsplit(page.url).fragment != ROUTE[1:]:
                 page.evaluate("route => { location.hash = route; }", ROUTE)
             try:
-                result = page.wait_for_function(READ_TRANSCRIPT, arg=GRADE_HEADERS, timeout=60_000)
+                result = page.wait_for_function(READ_TRANSCRIPT, arg=list(GRADE_HEADERS), timeout=60_000)
             except BrowserTimeout:
                 raise RuntimeError("已进入研究生成绩应用，但未读到成绩表。请用 --headed --check 确认页面是否正常打开。") from None
             if not _is_grade_app(page.url):
