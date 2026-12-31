@@ -2,7 +2,7 @@
 
 ## 研究生版
 
-本分支的 **Fudan Graduate Grades Monitor** 工作流在北京时间每天 08:00 至 19:00 每 15 分钟检查一次，19:00 是当天最后一次。工作流通过复旦官方 WebVPN 打开研究生「我的成绩应用」，通过 UIS 登录，读取「成绩信息」和「所有有效课程平均绩点」。首次成功运行会发送初始化邮件，有新出分、成绩或总绩点变化时会发送更新邮件。
+本分支的 **Fudan Graduate Grades Monitor** 工作流在北京时间每天 08:00 至 19:00 每 10 分钟检查一次，19:00 是当天最后一次。工作流通过复旦官方 WebVPN 打开研究生「我的成绩应用」，通过 UIS 登录，读取「成绩信息」和「所有有效课程平均绩点」。首次成功运行会发送初始化邮件，有新出分、成绩或总绩点变化时会发送更新邮件。
 
 GitHub Actions 使用现有的 `STUDENT_ID`、`UIS_PASSWORD`、`QQ_EMAIL_SENDER` 和 `QQ_SMTP_AUTH_CODE`。提交文件以后，在 **Actions → Fudan Graduate Grades Monitor → Run workflow** 从默认分支启动一次。工作流需要仓库的写入权限来保存 `graduate_grades_encrypted.json`。
 

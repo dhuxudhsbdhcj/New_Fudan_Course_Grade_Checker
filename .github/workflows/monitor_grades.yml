@@ -2,8 +2,8 @@ name: Fudan Graduate Grades Monitor
 
 on:
   schedule:
-    # UTC 00:00–10:45 is 08:00–18:45 in Beijing.
-    - cron: '*/15 0-10 * * *'
+    # UTC 00:00–10:50 is 08:00–18:50 in Beijing.
+    - cron: '*/10 0-10 * * *'
     # Final check at 19:00 Beijing time.
     - cron: '0 11 * * *'
   workflow_dispatch:
