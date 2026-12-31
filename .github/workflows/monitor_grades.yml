@@ -1,11 +1,11 @@
 name: Fudan Graduate Grades Monitor
 
 on:
-  schedule:
-    - cron: '0,10,20,30,40,50 8-18 * * *'
-      timezone: 'Asia/Shanghai'
-    - cron: '0 19 * * *'
-      timezone: 'Asia/Shanghai'
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: monitor
   workflow_dispatch:
     inputs:
       mode:
@@ -44,7 +44,7 @@ jobs:
         python-version: '3.12'
 
     - name: Send test email
-      if: github.event_name == 'workflow_dispatch' && inputs.mode == 'email-test'
+      if: inputs.mode == 'email-test'
       env:
         StuId: ${{ secrets.STUDENT_ID }}
         QQ_SMTP: ${{ secrets.QQ_SMTP_AUTH_CODE }}
@@ -74,7 +74,7 @@ jobs:
         fi
 
     - name: Commit and push changes (only if grades changed)
-      if: github.event_name != 'workflow_dispatch' || inputs.mode == 'monitor'
+      if: inputs.mode == 'monitor'
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
